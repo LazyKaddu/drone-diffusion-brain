@@ -1,7 +1,7 @@
 # Contributing to Drone Diffusion Brain
 
 Thank you for your interest in contributing to **Drone Diffusion Brain**! We welcome contributions from roboticists, machine learning researchers, and software engineers to push the state of the art in generative diffusion policies for autonomous aerial navigation.
-
+ 
 ---
 
 ## Table of Contents
