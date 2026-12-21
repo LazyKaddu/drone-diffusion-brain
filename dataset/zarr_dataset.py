@@ -219,18 +219,41 @@ class DroneZarrDataset(Dataset):
             self.stats = stats
 
     def _compute_stats(self) -> Dict[str, Dict[str, list]]:
-        """Computes min, max, range normalizer bounds across training trajectories."""
-        obs_arr = self.obs_data[:]
-        if self.obs_dim is not None and obs_arr.shape[1] > self.obs_dim:
-            obs_arr = obs_arr[:, :self.obs_dim]
-        act_arr = self.action_data[:]
+        """Computes min, max, range normalizer bounds across selected episodes."""
+        obs_min = None
+        obs_max = None
+        act_min = None
+        act_max = None
 
-        obs_min = np.min(obs_arr, axis=0)
-        obs_max = np.max(obs_arr, axis=0)
+        for ep_start, ep_end in self.episodes:
+            if ep_end <= ep_start:
+                continue
+
+            obs_chunk = self.obs_data[ep_start:ep_end]
+            if self.obs_dim is not None and obs_chunk.shape[1] > self.obs_dim:
+                obs_chunk = obs_chunk[:, :self.obs_dim]
+            act_chunk = self.action_data[ep_start:ep_end]
+
+            ep_obs_min = np.min(obs_chunk, axis=0)
+            ep_obs_max = np.max(obs_chunk, axis=0)
+            ep_act_min = np.min(act_chunk, axis=0)
+            ep_act_max = np.max(act_chunk, axis=0)
+
+            if obs_min is None:
+                obs_min = ep_obs_min
+                obs_max = ep_obs_max
+                act_min = ep_act_min
+                act_max = ep_act_max
+            else:
+                obs_min = np.minimum(obs_min, ep_obs_min)
+                obs_max = np.maximum(obs_max, ep_obs_max)
+                act_min = np.minimum(act_min, ep_act_min)
+                act_max = np.maximum(act_max, ep_act_max)
+
+        if obs_min is None:
+            raise ValueError("Cannot compute normalization statistics from empty episodes.")
+
         obs_range = np.maximum(obs_max - obs_min, 1e-4)
-
-        act_min = np.min(act_arr, axis=0)
-        act_max = np.max(act_arr, axis=0)
         act_range = np.maximum(act_max - act_min, 1e-4)
 
         return {

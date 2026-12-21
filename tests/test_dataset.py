@@ -195,6 +195,74 @@ class TestDroneZarrDataset:
             act = dataset[i]["action"]
             assert act.min() >= -1.01 and act.max() <= 1.01
 
+    def test_stats_computed_from_selected_episodes_only(self, tmp_path):
+        store_path = str(tmp_path / "two_episode_ranges.zarr")
+        ep_len = 10
+        obs_dim = 4
+        act_dim = 2
+        img_shape = (3, 16, 16)
+
+        with ZarrDataWriter(
+            zarr_path=store_path,
+            obs_dim=obs_dim,
+            action_dim=act_dim,
+            img_shape=img_shape,
+            img_chunks=10,
+            data_chunks=10,
+            overwrite=True,
+        ) as writer:
+            # Episode 0: small range
+            ep0_img = np.zeros((ep_len, *img_shape), dtype=np.uint8)
+            ep0_obs = np.linspace(0.0, 1.0, ep_len * obs_dim, dtype=np.float32).reshape(ep_len, obs_dim)
+            ep0_act = np.linspace(-1.0, 1.0, ep_len * act_dim, dtype=np.float32).reshape(ep_len, act_dim)
+            writer.append_episode(ep0_img, ep0_obs, ep0_act)
+
+            # Episode 1: drastically larger range (must not leak into episode 0 stats)
+            ep1_img = np.zeros((ep_len, *img_shape), dtype=np.uint8)
+            ep1_obs = np.linspace(100.0, 200.0, ep_len * obs_dim, dtype=np.float32).reshape(ep_len, obs_dim)
+            ep1_act = np.linspace(50.0, 100.0, ep_len * act_dim, dtype=np.float32).reshape(ep_len, act_dim)
+            writer.append_episode(ep1_img, ep1_obs, ep1_act)
+
+        train_dataset = DroneZarrDataset(
+            zarr_path=store_path,
+            obs_horizon=1,
+            pred_horizon=4,
+            obs_type="kin",
+            episode_indices=[0],
+        )
+
+        # Stats must match episode 0 only
+        np.testing.assert_allclose(train_dataset.stats["obs"]["min"], ep0_obs.min(axis=0))
+        np.testing.assert_allclose(train_dataset.stats["obs"]["max"], ep0_obs.max(axis=0))
+        np.testing.assert_allclose(train_dataset.stats["action"]["min"], ep0_act.min(axis=0))
+        np.testing.assert_allclose(train_dataset.stats["action"]["max"], ep0_act.max(axis=0))
+
+        # Validation dataset must reuse training stats rather than recomputing from episode 1
+        val_dataset = DroneZarrDataset(
+            zarr_path=store_path,
+            obs_horizon=1,
+            pred_horizon=4,
+            obs_type="kin",
+            episode_indices=[1],
+            stats=train_dataset.stats,
+        )
+        assert val_dataset.stats == train_dataset.stats
+
+        # Because validation values far exceed training bounds, normalized outputs exceed 1.0
+        val_sample = val_dataset[0]
+        assert val_sample["obs"].min() > 1.0
+        assert val_sample["action"].min() > 1.0
+
+    def test_empty_episode_selection_raises(self, temp_zarr_store):
+        with pytest.raises(ValueError, match="empty episodes"):
+            DroneZarrDataset(
+                zarr_path=temp_zarr_store["path"],
+                obs_horizon=1,
+                pred_horizon=4,
+                obs_type="kin",
+                episode_indices=[],
+            )
+
 
 class TestGetDataLoaders:
     def test_dataloader_partition_and_batches(self, mock_cfg, temp_zarr_store):
@@ -216,3 +284,58 @@ class TestGetDataLoaders:
         val_batch = next(iter(val_loader))
         assert val_batch["obs"].shape[1:] == (1, 23)
         assert val_batch["action"].shape[1:] == (16, 4)
+
+    def test_dataloaders_no_validation_stats_leakage(self, mock_cfg, tmp_path):
+        store_path = str(tmp_path / "split_leakage.zarr")
+        ep_len = 10
+        obs_dim = 4
+        act_dim = 2
+        img_shape = (3, 16, 16)
+
+        with ZarrDataWriter(
+            zarr_path=store_path,
+            obs_dim=obs_dim,
+            action_dim=act_dim,
+            img_shape=img_shape,
+            img_chunks=10,
+            data_chunks=10,
+            overwrite=True,
+        ) as writer:
+            ep_obs_list = [
+                np.full((ep_len, obs_dim), 1.0, dtype=np.float32),
+                np.full((ep_len, obs_dim), 1000.0, dtype=np.float32),
+            ]
+            ep_act_list = [
+                np.full((ep_len, act_dim), 0.5, dtype=np.float32),
+                np.full((ep_len, act_dim), 500.0, dtype=np.float32),
+            ]
+            for ep_obs, ep_act in zip(ep_obs_list, ep_act_list):
+                writer.append_episode(
+                    np.zeros((ep_len, *img_shape), dtype=np.uint8),
+                    ep_obs,
+                    ep_act,
+                )
+
+        mock_cfg.data.zarr_path = store_path
+        mock_cfg.data.val_split = 0.5
+        mock_cfg.policy.obs_dim = obs_dim
+        mock_cfg.policy.action_dim = act_dim
+        mock_cfg.policy.pred_horizon = 4
+        mock_cfg.training.batch_size = 4
+
+        train_loader, val_loader, stats = get_dataloaders(mock_cfg)
+
+        # Validation dataset must share the exact training stats
+        assert val_loader.dataset.stats == train_loader.dataset.stats
+        assert stats == train_loader.dataset.stats
+
+        # Determine which episode was selected for training
+        train_ep_start, _ = train_loader.dataset.episodes[0]
+        train_ep_idx = train_ep_start // ep_len
+        expected_obs = ep_obs_list[train_ep_idx]
+        expected_act = ep_act_list[train_ep_idx]
+
+        np.testing.assert_allclose(stats["obs"]["min"], expected_obs.min(axis=0))
+        np.testing.assert_allclose(stats["obs"]["max"], expected_obs.max(axis=0))
+        np.testing.assert_allclose(stats["action"]["min"], expected_act.min(axis=0))
+        np.testing.assert_allclose(stats["action"]["max"], expected_act.max(axis=0))
